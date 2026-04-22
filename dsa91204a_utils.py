@@ -292,7 +292,8 @@ class DSA91204A:
         data_rate_bps: nominal data rate in bps
         jtf_bw_hz    : JTF 3dB bandwidth — rule of thumb: data_rate / 1667
                     5.12 Gbps → ~3.07 MHz
-        pll_order    : 1 or 2 (second order is standard for most serial protocols)
+        pll_order    : accepted for compatibility; the 90000-series SCPI command
+                       tree does not expose a separate JTF order setting.
         """
         scope = self._connect()
         try:
@@ -300,13 +301,12 @@ class DSA91204A:
 
             if method == 'PLL':
                 scope.write(f':MEASure:CLOCk:METHod:JTF {jtf_bw_hz}')
-                scope.write(f':MEASure:CLOCk:METHod:JTF:ORDer {pll_order}')  # 2nd order
 
             scope.write(':MEASure:CLOCk:VERTical:RANGe 1.0')
             scope.write(':MEASure:CLOCk:VERTical:OFFSet 0.0')
             scope.write(':MEASure:CLOCk:METHod:EDGE BOTH')
 
-            print(f"[setup_clock_recovery] {method} order={pll_order}, "
+            print(f"[setup_clock_recovery] {method}, "
                 f"{data_rate_bps/1e9:.4f} Gbps, JTF={jtf_bw_hz/1e6:.3f} MHz")
         finally:
             scope.close()

@@ -58,8 +58,7 @@ def main():
     scope_obj.set_channel(channel=CHANNEL, scale_V=SCALE_V,
                           offset_V=OFFSET_V, coupling='DC', impedance='FIFTY')
     
-    scope_obj.set_timebase(f':TIMebase:SCALe {EYE_UI_SHOWN / (DATA_RATE * 10):.6e}')
-    scope_obj.set_timebase(':TIMebase:REFerence CENTer')
+    scope_obj.set_timebase(scale_s=EYE_UI_SHOWN / (DATA_RATE * 10))
 
     #scope_obj.set_timebase(channel=CHANNEL, scale_s=1 / DATA_RATE * 2)
     

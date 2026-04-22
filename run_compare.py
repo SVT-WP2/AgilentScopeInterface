@@ -15,7 +15,6 @@ If you see traces bleeding into the eye center:
 
 import os
 import time
-import platform
 from datetime import datetime
 from dsa91204a_utils import DSA91204A, connect
 
@@ -184,13 +183,14 @@ def run_scpi():
         scope.query('*OPC?')
 
         # ── Channel ────────────────────────────────────────────────────────
-        scope.write(':CHANnel2:DISPlay ON')
-        scope.write(':CHANnel2:SCALe 0.5')
-        scope.write(':CHANnel2:OFFSet 0.0')
-        scope.write(':CHANnel2:COUPling DC')
-        scope.write(':CHANnel2:IMPedance FIFTY')
-        for ch in ['CHANnel1', 'CHANnel3', 'CHANnel4']:
-            scope.write(f':{ch}:DISPlay OFF')
+        scope.write(f':{CHANNEL}:DISPlay ON')
+        scope.write(f':{CHANNEL}:SCALe 0.5')
+        scope.write(f':{CHANNEL}:OFFSet 0.0')
+        scope.write(f':{CHANNEL}:COUPling DC')
+        scope.write(f':{CHANNEL}:IMPedance FIFTY')
+        for ch in ['CHANnel1', 'CHANnel2', 'CHANnel3', 'CHANnel4']:
+            if ch != CHANNEL:
+                scope.write(f':{ch}:DISPlay OFF')
 
         err = scope.query(':SYSTem:ERRor?')
         print(f"[error check] {err}")

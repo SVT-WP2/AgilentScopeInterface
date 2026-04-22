@@ -2,16 +2,18 @@
 
 set -e
 
+cd "$(dirname "$0")"
+
 python3 -m venv venv
 source venv/bin/activate
-pip install --upgrade pip
+python -m pip install --upgrade pip
 
 # Common dependencies (all platforms)
-pip install pyvisa pyvisa-py numpy
+python -m pip install pyvisa pyvisa-py numpy
 
 # Windows-only: COM automation for RPI path
 if [[ "$OSTYPE" == "msys" || "$OSTYPE" == "win32" || "$OS" == "Windows_NT" ]]; then
-    pip install pywin32
+    python -m pip install pywin32
     echo "Windows detected — pywin32 installed (RPI path available)"
 else
     echo "macOS/Linux detected — pywin32 skipped (SCPI path only)"
