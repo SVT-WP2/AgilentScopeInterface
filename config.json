@@ -4,6 +4,7 @@
   "data_rate_bps": 5120000000.0,
   "eye_ui_shown": 2.5,
   "ber": 1e-12,
+  "rjdj_ber": "E12",
   "accum_time_s": 5,
   "cdr_preset": "second_order_pll",
   "channel_scale_v": 0.5,
@@ -11,6 +12,8 @@
   "channel_coupling": null,
   "channel_impedance": null,
   "sample_rate_sps": 40000000000.0,
+  "cdr_peaking_db": 1.25,
+  "rjdj_interpolate": "LINear",
   "enable_eye_fold": false,
   "enable_jitter_histogram": false,
   "output_dir": "data"

@@ -25,6 +25,7 @@ DEFAULT_CONFIG = {
     'data_rate_bps': 5.12e9,
     'eye_ui_shown': 2.5,
     'ber': 1e-12,
+    'rjdj_ber': 'E12',
     'accum_time_s': 5,
     'cdr_preset': 'second_order_pll',
     'channel_scale_v': 0.5,
@@ -32,6 +33,8 @@ DEFAULT_CONFIG = {
     'channel_coupling': None,
     'channel_impedance': None,
     'sample_rate_sps': 40e9,
+    'cdr_peaking_db': 1.25,
+    'rjdj_interpolate': 'LINear',
     'enable_eye_fold': False,
     'enable_jitter_histogram': False,
     'output_dir': 'data',
@@ -69,37 +72,37 @@ def build_cdr_presets(data_rate_bps):
         },
         'constant_freq': {
             'method': 'CFRequency', 'bw_mode': None,
-            'bw_hz': data_rate_bps, 'edge': 'BOTH',
+            'bw_hz': data_rate_bps, 'peaking_db': None, 'edge': 'BOTH',
             'note': 'Constant frequency — ideal fixed-rate clock, no jitter tracking',
         },
         'second_order_pll': {
             'method': 'PLL', 'bw_mode': 'JTF',
-            'bw_hz': data_rate_bps / 1667, 'edge': 'BOTH',
+            'bw_hz': data_rate_bps / 1667, 'peaking_db': None, 'edge': 'BOTH',
             'note': 'Second-order PLL clock recovery, JTF bandwidth = data_rate/1667',
         },
         'oif_cei': {
             'method': 'PLL', 'bw_mode': 'JTF',
-            'bw_hz': data_rate_bps / 1667, 'edge': 'BOTH',
+            'bw_hz': data_rate_bps / 1667, 'peaking_db': None, 'edge': 'BOTH',
             'note': 'OIF-CEI 2nd-order PLL, standard compliance bandwidth',
         },
         'tight': {
             'method': 'PLL', 'bw_mode': 'JTF',
-            'bw_hz': data_rate_bps / 5000, 'edge': 'BOTH',
+            'bw_hz': data_rate_bps / 5000, 'peaking_db': None, 'edge': 'BOTH',
             'note': 'Tighter BW — tracks only slow drift, cleaner eye display',
         },
         'very_tight': {
             'method': 'PLL', 'bw_mode': 'JTF',
-            'bw_hz': data_rate_bps / 20000, 'edge': 'BOTH',
+            'bw_hz': data_rate_bps / 20000, 'peaking_db': None, 'edge': 'BOTH',
             'note': 'Very tight BW — best looking eye, not for BER extrapolation',
         },
         'ojtf_oif': {
             'method': 'PLL', 'bw_mode': 'OJTF',
-            'bw_hz': data_rate_bps / 1667, 'edge': 'BOTH',
+            'bw_hz': data_rate_bps / 1667, 'peaking_db': None, 'edge': 'BOTH',
             'note': 'OJTF variant — mathematically equivalent but different numerics',
         },
         'rising_only': {
             'method': 'PLL', 'bw_mode': 'JTF',
-            'bw_hz': data_rate_bps / 1667, 'edge': 'RISing',
+            'bw_hz': data_rate_bps / 1667, 'peaking_db': None, 'edge': 'RISing',
             'note': 'Rising edges only — try for asymmetric NRZ',
         },
     }
@@ -124,11 +127,14 @@ def parse_args():
     parser.add_argument('--data-rate-bps', type=float)
     parser.add_argument('--eye-ui-shown', type=float)
     parser.add_argument('--ber', type=float)
+    parser.add_argument('--rjdj-ber')
     parser.add_argument('--accum-time-s', type=float)
     parser.add_argument('--cdr-preset',
                         choices=sorted(build_cdr_presets(1.0).keys()))
     parser.add_argument('--output-dir')
     parser.add_argument('--sample-rate-sps', type=float)
+    parser.add_argument('--cdr-peaking-db', type=float)
+    parser.add_argument('--rjdj-interpolate')
     parser.add_argument('--channel-scale-v', type=float)
     parser.add_argument('--channel-offset-v', type=float)
     parser.add_argument('--channel-coupling')
@@ -161,6 +167,48 @@ def safe_q(scope, cmd, timeout_ms=8000):
         scope.timeout = old
 
 
+def valid_measurement_value(value):
+    return value is not None and value < NO_RESULT
+
+
+def _metric_key(name):
+    name = name.strip()
+    if '(' in name and name.endswith(')'):
+        base, fmt = name[:-1].split('(', 1)
+        return f"{base}_{fmt}_s".replace('/', '_').replace('-', '_')
+    return f"{name}_s".replace('/', '_').replace('-', '_')
+
+
+def parse_rjdj_all(raw, max_jitter_s):
+    parts = [part.strip() for part in raw.split(',') if part.strip()]
+    if not parts:
+        return {}
+
+    # Older scripts assumed a bare numeric list. Keep that fallback for firmware
+    # variants, but the documented format is named triples.
+    try:
+        nums = [float(part) for part in parts]
+    except ValueError:
+        nums = None
+
+    if nums is not None:
+        labels = ['RJ_rms_s', 'RJ_pp_s', 'DJ_pp_s', 'DDJ_pp_s', 'PJ_pp_s', 'TJ_pp_s']
+        return {k: clamp_jitter(v if v < NO_RESULT else None, max_jitter_s)
+                for k, v in zip(labels, nums)}
+
+    results = {}
+    for i in range(0, len(parts) - 2, 3):
+        metric, value, state = parts[i:i + 3]
+        try:
+            v = float(value)
+        except ValueError:
+            continue
+        key = _metric_key(metric)
+        results[key] = clamp_jitter(v if v < NO_RESULT else None, max_jitter_s)
+        results[f'{key}_state'] = state
+    return results
+
+
 def read_error(scope):
     """Return one SCPI error queue entry as text."""
     return scope.query(':SYSTem:ERRor?').strip()
@@ -187,15 +235,28 @@ def _setup_clock_recovery(scope, preset: dict):
     method  = preset['method']
     bw_mode = preset['bw_mode']
     bw_hz   = preset['bw_hz']
+    peaking = preset['peaking_db']
     edge    = preset['edge']
 
     print(f"[CDR] {preset['note']}")
-    write_checked(scope, f':MEASure:CLOCk:METHod {method}', 'CDR')
 
     if method == 'CFRequency':
-        write_checked(scope, f':MEASure:CLOCk:METHod:CFRequency {bw_hz:.6e}', 'CDR')
+        write_checked(scope, f':MEASure:CLOCk:METHod FIXed,{bw_hz:.6e}', 'CDR')
     elif bw_mode and bw_hz:
-        write_checked(scope, f':MEASure:CLOCk:METHod:{bw_mode} {bw_hz:.6e}', 'CDR')
+        if method == 'PLL' and bw_mode == 'JTF':
+            write_checked(
+                scope,
+                f':MEASure:CLOCk:METHod:JTF SOPLL,{preset["data_rate_bps"]:.6e},'
+                f'{bw_hz:.6e},{peaking:.6g}',
+                'CDR',
+            )
+        elif method == 'PLL' and bw_mode == 'OJTF':
+            write_checked(
+                scope,
+                f':MEASure:CLOCk:METHod:OJTF SOPLL,{preset["data_rate_bps"]:.6e},'
+                f'{bw_hz:.6e},{peaking:.6g}',
+                'CDR',
+            )
 
     if edge and method != 'NONE':
         write_checked(scope, f':MEASure:CLOCk:METHod:EDGE {edge}', 'CDR')
@@ -208,6 +269,12 @@ def _setup_clock_recovery(scope, preset: dict):
         print(f"[CDR] method readback: {scope.query(':MEASure:CLOCk:METHod?').strip()}")
     except Exception as e:
         print(f"[CDR] method readback failed: {e}")
+    try:
+        if bw_mode:
+            print(f"[CDR] {bw_mode} readback: "
+                  f"{scope.query(f':MEASure:CLOCk:METHod:{bw_mode}?').strip()}")
+    except Exception as e:
+        print(f"[CDR] {bw_mode} readback failed: {e}")
 
 
 
@@ -241,6 +308,8 @@ def run_scpi(cfg):
     ts     = datetime.now().strftime('%Y%m%d_%H%M%S')
     presets = build_cdr_presets(cfg['data_rate_bps'])
     preset = presets[cfg['cdr_preset']]
+    preset['data_rate_bps'] = cfg['data_rate_bps']
+    preset['peaking_db'] = cfg['cdr_peaking_db']
     max_jitter_s = 2.0 / cfg['data_rate_bps']
     os.makedirs(cfg['output_dir'], exist_ok=True)
 
@@ -312,6 +381,7 @@ def run_scpi(cfg):
         #dump_errors(scope, 'TIE with time')
 
         # ── Clock recovery ─────────────────────────────────────────────────
+        write_checked(scope, f":MEASure:SOURce {cfg['channel']}", 'Measurement source')
         _setup_clock_recovery(scope, preset)
 
         # ── Optionally verify actual data rate before committing ───────────
@@ -322,11 +392,13 @@ def run_scpi(cfg):
                   f"(configured: {cfg['data_rate_bps']/1e9:.6f} Gbps)")
 
         # ── RJ/DJ — enable last, wait for SDA engine ───────────────────────
-        write_checked(scope, f":MEASure:RJDJ:SOURce {cfg['channel']}", 'RJDJ setup')
-        write_checked(scope, f":MEASure:RJDJ:BER {cfg['ber']}", 'RJDJ setup')
-        write_checked(scope, ':MEASure:RJDJ:METHod BOTH', 'RJDJ setup')
-        write_checked(scope, ':MEASure:RJDJ:INTerpolate ON', 'RJDJ setup')
-        write_checked(scope, ':MEASure:RJDJ:STATe ON', 'RJDJ setup')
+        write_checked(scope, f":MEASure:RJDJ:SOURce{cfg['channel']}", 'RJDJ setup')
+        write_checked(scope, f":MEASure:RJDJ:BER{cfg['rjdj_ber']}", 'RJDJ setup')
+        write_checked(scope, ':MEASure:RJDJ:METHodBOTH', 'RJDJ setup')
+        write_checked(scope, f":MEASure:RJDJ:INTerpolate{cfg['rjdj_interpolate']}",
+                      'RJDJ setup')
+        write_checked(scope, ':MEASure:RJDJ:PLENgthAUTO', 'RJDJ setup')
+        write_checked(scope, ':MEASure:RJDJ:STATeON', 'RJDJ setup')
         scope.query('*OPC?')
         dump_errors(scope, 'RJDJ setup')
         time.sleep(3)
@@ -364,22 +436,17 @@ def run_scpi(cfg):
             tj = clamp_jitter(safe_q(scope, ':MEASure:RJDJ:TJRJDJ?', timeout_ms=60000),
                               max_jitter_s)
             all_raw = scope.query(':MEASure:RJDJ:ALL?')
-            all_vals = []
-            for x in all_raw.split(','):
-                try:
-                    all_vals.append(float(x))
-                except ValueError:
-                    all_vals.append(9.9e37)
-            labels  = ['RJ_rms_s', 'RJ_pp_s', 'DJ_pp_s', 'DDJ_pp_s', 'PJ_pp_s', 'TJ_pp_s']
             jitter  = {'RJ_rms_s': rj, 'TJ_s': tj}
-            jitter.update({k: clamp_jitter(v if v < NO_RESULT else None, max_jitter_s)
-                           for k, v in zip(labels, all_vals)})
+            jitter.update(parse_rjdj_all(all_raw, max_jitter_s))
         except Exception as e:
             print(f"  RJDJ failed: {e}")
             jitter = {}
 
         print("\n[measure_rjdj]")
         for k, v in jitter.items():
+            if k.endswith('_state'):
+                print(f"  {k:15s} = {v}")
+                continue
             label = f"{v:.6g} s  ({v * 1e12:.3f} ps)" if v is not None else "NO RESULT"
             print(f"  {k:15s} = {label}")
 

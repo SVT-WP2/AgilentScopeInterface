@@ -497,9 +497,13 @@ class DSA91204A:
             writer.writerow(['channel',    channel,      ''])
             writer.writerow(['data_rate',  data_rate_bps,'bps'])
             for k, v in {**eye, **jitter}.items():
-                writer.writerow([k,
-                                '' if v is None else f'{v:.6e}',
-                                units.get(k, '')])
+                if v is None:
+                    value = ''
+                elif isinstance(v, (int, float)):
+                    value = f'{v:.6e}'
+                else:
+                    value = str(v)
+                writer.writerow([k, value, units.get(k, '')])
         print(f"[save_results] CSV → {csv_path}")
 
         # ── TXT ───────────────────────────────────────────────────────────
@@ -528,6 +532,8 @@ class DSA91204A:
             for k, v in jitter.items():
                 if v is None:
                     f.write(f"  {k:15s} = NO RESULT\n")
+                elif not isinstance(v, (int, float)):
+                    f.write(f"  {k:15s} = {v}\n")
                 else:
                     f.write(f"  {k:15s} = {v*1e12:.3f} ps\n")
         print(f"[save_results] TXT → {txt_path}")
