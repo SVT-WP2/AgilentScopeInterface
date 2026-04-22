@@ -32,6 +32,8 @@ DEFAULT_CONFIG = {
     'channel_coupling': 'DC',
     'channel_impedance': 'FIFTY',
     'sample_rate_sps': 40e9,
+    'enable_eye_fold': False,
+    'enable_jitter_histogram': False,
     'output_dir': 'data',
 }
 
@@ -126,6 +128,10 @@ def parse_args():
     parser.add_argument('--channel-offset-v', type=float)
     parser.add_argument('--channel-coupling')
     parser.add_argument('--channel-impedance')
+    parser.add_argument('--enable-eye-fold', action='store_true', default=None,
+                        help='Enable the optional MTESt eye folding display.')
+    parser.add_argument('--enable-jitter-histogram', action='store_true', default=None,
+                        help='Try to switch display to jitter histogram and save a screenshot.')
     return parser.parse_args()
 
 
@@ -148,6 +154,21 @@ def safe_q(scope, cmd, timeout_ms=8000):
         return None
     finally:
         scope.timeout = old
+
+
+def read_error(scope):
+    """Return one SCPI error queue entry as text."""
+    return scope.query(':SYSTem:ERRor?').strip()
+
+
+def write_checked(scope, cmd, label):
+    """Write a command and immediately print any SCPI error it raises."""
+    scope.write(cmd)
+    err = read_error(scope)
+    if not err.startswith('0'):
+        print(f"[{label}] {cmd} -> {err}")
+        return False
+    return True
 
 
 def clamp_jitter(v, max_jitter_s):
@@ -182,7 +203,7 @@ def _setup_clock_recovery(scope, preset: dict):
 
 def dump_errors(scope, label):
     while True:
-        err = scope.query(':SYSTem:ERRor?').strip()
+        err = read_error(scope)
         print(f'[{label}] {err}')
         if err.startswith('0'):
             break
@@ -221,19 +242,19 @@ def run_scpi(cfg):
         scope.query('*OPC?')
         scope.write(':AUToscale')
         scope.query('*OPC?')
+        dump_errors(scope, 'Reset/autoscale')
 
         # ── Channel ────────────────────────────────────────────────────────
-        scope.write(f":{cfg['channel']}:DISPlay ON")
-        scope.write(f":{cfg['channel']}:SCALe {cfg['channel_scale_v']}")
-        scope.write(f":{cfg['channel']}:OFFSet {cfg['channel_offset_v']}")
-        scope.write(f":{cfg['channel']}:COUPling {cfg['channel_coupling']}")
-        scope.write(f":{cfg['channel']}:IMPedance {cfg['channel_impedance']}")
+        write_checked(scope, f":{cfg['channel']}:DISPlay ON", 'Channel setup')
+        write_checked(scope, f":{cfg['channel']}:SCALe {cfg['channel_scale_v']}", 'Channel setup')
+        write_checked(scope, f":{cfg['channel']}:OFFSet {cfg['channel_offset_v']}", 'Channel setup')
+        write_checked(scope, f":{cfg['channel']}:COUPling {cfg['channel_coupling']}", 'Channel setup')
+        if cfg.get('channel_impedance'):
+            write_checked(scope, f":{cfg['channel']}:IMPedance {cfg['channel_impedance']}",
+                          'Channel setup')
         for ch in ['CHANnel1', 'CHANnel2', 'CHANnel3', 'CHANnel4']:
             if ch != cfg['channel']:
-                scope.write(f':{ch}:DISPlay OFF')
-
-        err = scope.query(':SYSTem:ERRor?')
-        print(f"[error check] {err}")
+                write_checked(scope, f':{ch}:DISPlay OFF', 'Channel setup')
 
         # ── Free-run trigger ───────────────────────────────────────────────
         scope.write(':TRIGger:SWEep AUTO')
@@ -254,11 +275,11 @@ def run_scpi(cfg):
 
         dump_errors(scope, 'Timebase — auto-scaled to data rate')
 
-        # ── Real-time eye fold (visual display) ───────────────────────────
-        scope.write(f":MTESt:SOURce {cfg['channel']}")
-        scope.write(':MTESt:FOLDing ON')
-
-        dump_errors(scope, 'Real-time eye fold')
+        # ── Optional real-time eye fold (visual display) ───────────────────
+        if cfg['enable_eye_fold']:
+            scope.write(f":MTESt:SOURce {cfg['channel']}")
+            scope.write(':MTESt:FOLDing ON')
+            dump_errors(scope, 'Real-time eye fold')
 
         # ── Sample rate + memory ─────────────────────────────────────────
         scope.write(f":ACQuire:SRATe {cfg['sample_rate_sps']:.6e}")
@@ -349,26 +370,20 @@ def run_scpi(cfg):
             label = f"{v:.6g} s  ({v * 1e12:.3f} ps)" if v is not None else "NO RESULT"
             print(f"  {k:15s} = {label}")
 
-        # ── Jitter histogram display + screenshot ──────────────────────────
-        # Switch the scope display to the jitter histogram view, wait for
-        # it to render, capture a screenshot, then return to the eye view.
-        try:
-            scope.write(f':MEASure:JITTer:MEASurement TIEData')  # TIE = Time Interval Error
-            scope.write(':MEASure:JITTer:HISTogram ON')
-            scope.query('*OPC?')
-            time.sleep(2)   # give the histogram time to render
+        if cfg['enable_jitter_histogram']:
+            try:
+                scope.write(':MEASure:JITTer:MEASurement TIEData')
+                scope.write(':MEASure:JITTer:HISTogram ON')
+                scope.query('*OPC?')
+                time.sleep(2)
 
-            jitter_png = os.path.join(cfg['output_dir'], f"jitter_{cfg['cdr_preset']}_{ts}.png")
-            _save_screenshot(scope, jitter_png)
+                jitter_png = os.path.join(
+                    cfg['output_dir'], f"jitter_{cfg['cdr_preset']}_{ts}.png")
+                _save_screenshot(scope, jitter_png)
 
-            # Save jitter data to CSV on the scope's local disk (optional)
-            # scope.write(f':DISK:SAVE:JITTer "C:\\jitter_{ts}.txt"')
-
-            # Restore eye display
-            scope.write(':MEASure:JITTer:HISTogram OFF')
-        except Exception as e:
-            print(f"[jitter histogram] failed (non-fatal): {e}")
-            jitter_png = None
+                scope.write(':MEASure:JITTer:HISTogram OFF')
+            except Exception as e:
+                print(f"[jitter histogram] failed (non-fatal): {e}")
 
         # ── Save results ───────────────────────────────────────────────────
         results_base = os.path.join(cfg['output_dir'], f"results_{cfg['cdr_preset']}_{ts}")
