@@ -1,0 +1,15 @@
+{
+  "visa_address": "TCPIP0::128.141.63.145::5025::SOCKET",
+  "channel": "CHANnel2",
+  "data_rate_bps": 5120000000.0,
+  "eye_ui_shown": 2.5,
+  "ber": 1e-12,
+  "accum_time_s": 5,
+  "cdr_preset": "very_tight",
+  "channel_scale_v": 0.5,
+  "channel_offset_v": 0.0,
+  "channel_coupling": "DC",
+  "channel_impedance": "FIFTY",
+  "sample_rate_sps": 40000000000.0,
+  "output_dir": "data"
+}

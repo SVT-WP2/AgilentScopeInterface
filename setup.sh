@@ -11,16 +11,11 @@ python -m pip install --upgrade pip
 # Common dependencies (all platforms)
 python -m pip install pyvisa pyvisa-py numpy
 
-# Windows-only: COM automation for RPI path
-if [[ "$OSTYPE" == "msys" || "$OSTYPE" == "win32" || "$OS" == "Windows_NT" ]]; then
-    python -m pip install pywin32
-    echo "Windows detected — pywin32 installed (RPI path available)"
-else
-    echo "macOS/Linux detected — pywin32 skipped (SCPI path only)"
-fi
+echo "SCPI dependencies installed."
 
 echo ""
 echo "Setup complete. Activate your environment with:"
 echo "  source venv/bin/activate"
 echo "Then run:"
 echo "  python run_scope.py"
+echo "  python run_compare.py --help"

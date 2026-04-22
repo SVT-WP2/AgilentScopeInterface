@@ -13,25 +13,27 @@ If you see traces bleeding into the eye center:
   3. Try 'rising_only' if your signal has asymmetric rise/fall times.
 """
 
+import argparse
+import json
 import os
 import time
 from datetime import datetime
-from dsa91204a_utils import DSA91204A, connect
 
-# ── Configuration ──────────────────────────────────────────────────────────
-VISA_ADDRESS  = 'TCPIP0::128.141.63.145::5025::SOCKET'
-CHANNEL       = 'CHANnel2'
-CHANNEL_INT   = 2
-DATA_RATE     = 5.12e9           # bps — must match signal exactly for clean eye fold
-EYE_UI_SHOWN  = 2.5               # UI across the 10-division horizontal window
-BER           = 1e-12
-ACCUM_TIME_S  = 5
-MAX_JITTER_S  = 2.0 / DATA_RATE   # sanity ceiling: 2 UI
-
-# ── Clock recovery preset selector ────────────────────────────────────────
-# Change this string to switch presets.  Options: see CDR_PRESETS below.
-CDR_PRESET = 'very_tight'
-# ──────────────────────────────────────────────────────────────────────────
+DEFAULT_CONFIG = {
+    'visa_address': 'TCPIP0::128.141.63.145::5025::SOCKET',
+    'channel': 'CHANnel2',
+    'data_rate_bps': 5.12e9,
+    'eye_ui_shown': 2.5,
+    'ber': 1e-12,
+    'accum_time_s': 5,
+    'cdr_preset': 'very_tight',
+    'channel_scale_v': 0.5,
+    'channel_offset_v': 0.0,
+    'channel_coupling': 'DC',
+    'channel_impedance': 'FIFTY',
+    'sample_rate_sps': 40e9,
+    'output_dir': 'data',
+}
 
 # ── Clock recovery presets ─────────────────────────────────────────────────
 # Each preset is a dict that get unpacked into _setup_clock_recovery().
@@ -51,57 +53,89 @@ CDR_PRESET = 'very_tight'
 # 'edge'    : 'BOTH'    = use all transitions (balanced NRZ)
 #             'RISing'  = rising edges only (try if rise/fall asymmetric)
 #             'FALLing' = falling edges only
-CDR_PRESETS = {
-    
-    # No clock recovery — scope uses trigger as fold reference
-    'none': {
-        'method': 'NONE', 'bw_mode': None,
-        'bw_hz': None, 'edge': None,
-        'note': 'No clock recovery — trigger-based folding only',
-    },
-    # Constant frequency — ideal clock at exactly DATA_RATE, no PLL tracking
-    'constant_freq': {
-        'method': 'CFRequency', 'bw_mode': None,
-        'bw_hz': None, 'edge': 'BOTH',
-        'note': 'Constant frequency — ideal fixed-rate clock, no jitter tracking',
-    },
-
-    # OIF-CEI compliant — correct for standards-based measurements
-    'oif_cei': {
-        'method': 'PLL', 'bw_mode': 'JTF',
-        'bw_hz': DATA_RATE / 1667, 'edge': 'BOTH',
-        'note': 'OIF-CEI 2nd-order PLL, standard compliance bandwidth',
-    },
-    # Tighter loop — better visual eye, still reasonable for most signals
-    'tight': {
-        'method': 'PLL', 'bw_mode': 'JTF',
-        'bw_hz': DATA_RATE / 5000, 'edge': 'BOTH',
-        'note': 'Tighter BW — tracks only slow drift, cleaner eye display',
-    },
-    # Very tight — best visual eye, use for display/debug only
-    'very_tight': {
-        'method': 'PLL', 'bw_mode': 'JTF',
-        'bw_hz': DATA_RATE / 20000, 'edge': 'BOTH',
-        'note': 'Very tight BW — best looking eye, not for BER extrapolation',
-    },
-    # OJTF variant of OIF-CEI — try if JTF gives numerical issues
-    'ojtf_oif': {
-        'method': 'PLL', 'bw_mode': 'OJTF',
-        'bw_hz': DATA_RATE / 1667, 'edge': 'BOTH',
-        'note': 'OJTF variant — mathematically equivalent but different numerics',
-    },
-    # Rising edges only — try for asymmetric rise/fall signals
-    'rising_only': {
-        'method': 'PLL', 'bw_mode': 'JTF',
-        'bw_hz': DATA_RATE / 1667, 'edge': 'RISing',
-        'note': 'Rising edges only — try for asymmetric NRZ',
-    },
-}
-
 NO_RESULT = 9.9e37
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
+
+def build_cdr_presets(data_rate_bps):
+    return {
+        'none': {
+            'method': 'NONE', 'bw_mode': None,
+            'bw_hz': None, 'edge': None,
+            'note': 'No clock recovery — trigger-based folding only',
+        },
+        'constant_freq': {
+            'method': 'CFRequency', 'bw_mode': None,
+            'bw_hz': data_rate_bps, 'edge': 'BOTH',
+            'note': 'Constant frequency — ideal fixed-rate clock, no jitter tracking',
+        },
+        'oif_cei': {
+            'method': 'PLL', 'bw_mode': 'JTF',
+            'bw_hz': data_rate_bps / 1667, 'edge': 'BOTH',
+            'note': 'OIF-CEI 2nd-order PLL, standard compliance bandwidth',
+        },
+        'tight': {
+            'method': 'PLL', 'bw_mode': 'JTF',
+            'bw_hz': data_rate_bps / 5000, 'edge': 'BOTH',
+            'note': 'Tighter BW — tracks only slow drift, cleaner eye display',
+        },
+        'very_tight': {
+            'method': 'PLL', 'bw_mode': 'JTF',
+            'bw_hz': data_rate_bps / 20000, 'edge': 'BOTH',
+            'note': 'Very tight BW — best looking eye, not for BER extrapolation',
+        },
+        'ojtf_oif': {
+            'method': 'PLL', 'bw_mode': 'OJTF',
+            'bw_hz': data_rate_bps / 1667, 'edge': 'BOTH',
+            'note': 'OJTF variant — mathematically equivalent but different numerics',
+        },
+        'rising_only': {
+            'method': 'PLL', 'bw_mode': 'JTF',
+            'bw_hz': data_rate_bps / 1667, 'edge': 'RISing',
+            'note': 'Rising edges only — try for asymmetric NRZ',
+        },
+    }
+
+
+def load_config(path):
+    cfg = DEFAULT_CONFIG.copy()
+    if os.path.exists(path):
+        with open(path) as f:
+            cfg.update(json.load(f))
+    return cfg
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description='Run DSA91204A eye and jitter measurements over SCPI.'
+    )
+    parser.add_argument('--config', default='config.json',
+                        help='JSON config path (default: config.json)')
+    parser.add_argument('--visa-address')
+    parser.add_argument('--channel')
+    parser.add_argument('--data-rate-bps', type=float)
+    parser.add_argument('--eye-ui-shown', type=float)
+    parser.add_argument('--ber', type=float)
+    parser.add_argument('--accum-time-s', type=float)
+    parser.add_argument('--cdr-preset',
+                        choices=sorted(build_cdr_presets(1.0).keys()))
+    parser.add_argument('--output-dir')
+    parser.add_argument('--sample-rate-sps', type=float)
+    parser.add_argument('--channel-scale-v', type=float)
+    parser.add_argument('--channel-offset-v', type=float)
+    parser.add_argument('--channel-coupling')
+    parser.add_argument('--channel-impedance')
+    return parser.parse_args()
+
+
+def config_from_args(args):
+    cfg = load_config(args.config)
+    for key in DEFAULT_CONFIG:
+        value = getattr(args, key, None)
+        if value is not None:
+            cfg[key] = value
+    return cfg
 
 def safe_q(scope, cmd, timeout_ms=8000):
     """Query a float; return None on 9.9e37 sentinel or any exception."""
@@ -116,11 +150,11 @@ def safe_q(scope, cmd, timeout_ms=8000):
         scope.timeout = old
 
 
-def clamp_jitter(v):
+def clamp_jitter(v, max_jitter_s):
     """Reject physically impossible jitter values below the 9.9e37 sentinel."""
     if v is None:
         return None
-    return v if v < MAX_JITTER_S else None
+    return v if v < max_jitter_s else None
 
 
 def _setup_clock_recovery(scope, preset: dict):
@@ -133,7 +167,7 @@ def _setup_clock_recovery(scope, preset: dict):
     scope.write(f':MEASure:CLOCk:METHod {method}')
 
     if method == 'CFRequency':
-        scope.write(f':MEASure:CLOCk:METHod:CFRequency')
+        scope.write(f':MEASure:CLOCk:METHod:CFRequency {bw_hz:.6e}')
     elif bw_mode and bw_hz:
         scope.write(f':MEASure:CLOCk:METHod:{bw_mode} {bw_hz:.6e}')
 
@@ -155,6 +189,8 @@ def dump_errors(scope, label):
 
 def _save_screenshot(scope, path):
     """Capture and save a PNG screenshot."""
+    from dsa91204a_utils import DSA91204A
+
     scope.timeout = 60000
     scope.write(':DISPlay:DATA? PNG')
     img = DSA91204A._read_ieee_block(scope)
@@ -165,15 +201,19 @@ def _save_screenshot(scope, path):
 
 # ── Main SCPI measurement ──────────────────────────────────────────────────
 
-def run_scpi():
+def run_scpi(cfg):
+    from dsa91204a_utils import DSA91204A, connect
+
     print("\n" + "=" * 50)
     print("SCPI PATH")
     print("=" * 50)
     ts     = datetime.now().strftime('%Y%m%d_%H%M%S')
-    preset = CDR_PRESETS[CDR_PRESET]
-    os.makedirs('data', exist_ok=True)
+    presets = build_cdr_presets(cfg['data_rate_bps'])
+    preset = presets[cfg['cdr_preset']]
+    max_jitter_s = 2.0 / cfg['data_rate_bps']
+    os.makedirs(cfg['output_dir'], exist_ok=True)
 
-    scope = connect(VISA_ADDRESS, timeout_ms=30000)
+    scope = connect(cfg['visa_address'], timeout_ms=30000)
     try:
         # ── Reset ──────────────────────────────────────────────────────────
         scope.write('*RST')
@@ -183,13 +223,13 @@ def run_scpi():
         scope.query('*OPC?')
 
         # ── Channel ────────────────────────────────────────────────────────
-        scope.write(f':{CHANNEL}:DISPlay ON')
-        scope.write(f':{CHANNEL}:SCALe 0.5')
-        scope.write(f':{CHANNEL}:OFFSet 0.0')
-        scope.write(f':{CHANNEL}:COUPling DC')
-        scope.write(f':{CHANNEL}:IMPedance FIFTY')
+        scope.write(f":{cfg['channel']}:DISPlay ON")
+        scope.write(f":{cfg['channel']}:SCALe {cfg['channel_scale_v']}")
+        scope.write(f":{cfg['channel']}:OFFSet {cfg['channel_offset_v']}")
+        scope.write(f":{cfg['channel']}:COUPling {cfg['channel_coupling']}")
+        scope.write(f":{cfg['channel']}:IMPedance {cfg['channel_impedance']}")
         for ch in ['CHANnel1', 'CHANnel2', 'CHANnel3', 'CHANnel4']:
-            if ch != CHANNEL:
+            if ch != cfg['channel']:
                 scope.write(f':{ch}:DISPlay OFF')
 
         err = scope.query(':SYSTem:ERRor?')
@@ -208,20 +248,20 @@ def run_scpi():
         dump_errors(scope, 'Persistence + colour grade')
 
         # ── Timebase — auto-scaled to data rate ────────────────────────────
-        scale_s = EYE_UI_SHOWN / (DATA_RATE * 10)
+        scale_s = cfg['eye_ui_shown'] / (cfg['data_rate_bps'] * 10)
         scope.write(f':TIMebase:SCALe {scale_s:.6e}')
         scope.write(':TIMebase:REFerence CENTer')
 
         dump_errors(scope, 'Timebase — auto-scaled to data rate')
 
         # ── Real-time eye fold (visual display) ───────────────────────────
-        scope.write(f':MTESt:SOURce {CHANNEL}')
+        scope.write(f":MTESt:SOURce {cfg['channel']}")
         scope.write(':MTESt:FOLDing ON')
 
         dump_errors(scope, 'Real-time eye fold')
 
         # ── Sample rate + memory ─────────────────────────────────────────
-        scope.write(':ACQuire:SRATe 40E9')          # 40 GSa/s, matches your manual setup
+        scope.write(f":ACQuire:SRATe {cfg['sample_rate_sps']:.6e}")
         scope.write(':ACQuire:POINts:AUTO ON')      # default memory
 
         dump_errors(scope, 'Sample rate + memory')
@@ -246,11 +286,11 @@ def run_scpi():
         measured_rate = safe_q(scope, ':MEASure:DATarate?', timeout_ms=4000)
         if measured_rate:
             print(f"[verify] Measured data rate: {measured_rate/1e9:.6f} Gbps "
-                  f"(configured: {DATA_RATE/1e9:.6f} Gbps)")
+                  f"(configured: {cfg['data_rate_bps']/1e9:.6f} Gbps)")
 
         # ── RJ/DJ — enable last, wait for SDA engine ───────────────────────
-        scope.write(f':MEASure:RJDJ:SOURce {CHANNEL}')
-        scope.write(f':MEASure:RJDJ:BER {BER}')
+        scope.write(f":MEASure:RJDJ:SOURce {cfg['channel']}")
+        scope.write(f":MEASure:RJDJ:BER {cfg['ber']}")
         scope.write(':MEASure:RJDJ:METHod BOTH')
         scope.write(':MEASure:RJDJ:INTerpolate ON')
         scope.write(':MEASure:RJDJ:STATe ON')
@@ -259,13 +299,13 @@ def run_scpi():
 
         # ── Run and accumulate ─────────────────────────────────────────────
         scope.write(':RUN')
-        print(f"Accumulating for {ACCUM_TIME_S}s...")
-        time.sleep(ACCUM_TIME_S)
+        print(f"Accumulating for {cfg['accum_time_s']}s...")
+        time.sleep(cfg['accum_time_s'])
         scope.write(':STOP')
         scope.query('*OPC?')
 
         # ── Eye measurements ───────────────────────────────────────────────
-        scope.write(f':MEASure:SOURce {CHANNEL}')
+        scope.write(f":MEASure:SOURce {cfg['channel']}")
         eye = {
             'eye_height_V':  safe_q(scope, ':MEASure:CGRade:EHEight?'),
             'eye_width_s':   safe_q(scope, ':MEASure:CGRade:EWIDth?'),
@@ -280,13 +320,15 @@ def run_scpi():
             print(f"  {k:20s} = {label}")
 
         # ── Screenshot 1: eye diagram ──────────────────────────────────────
-        eye_png = f'data/eye_{CDR_PRESET}_{ts}.png'
+        eye_png = os.path.join(cfg['output_dir'], f"eye_{cfg['cdr_preset']}_{ts}.png")
         _save_screenshot(scope, eye_png)
 
         # ── RJ/DJ measurements ─────────────────────────────────────────────
         try:
-            rj = clamp_jitter(safe_q(scope, ':MEASure:RJDJ:RJ?',     timeout_ms=60000))
-            tj = clamp_jitter(safe_q(scope, ':MEASure:RJDJ:TJRJDJ?', timeout_ms=60000))
+            rj = clamp_jitter(safe_q(scope, ':MEASure:RJDJ:RJ?', timeout_ms=60000),
+                              max_jitter_s)
+            tj = clamp_jitter(safe_q(scope, ':MEASure:RJDJ:TJRJDJ?', timeout_ms=60000),
+                              max_jitter_s)
             all_raw = scope.query(':MEASure:RJDJ:ALL?')
             all_vals = []
             for x in all_raw.split(','):
@@ -296,7 +338,7 @@ def run_scpi():
                     all_vals.append(9.9e37)
             labels  = ['RJ_rms_s', 'RJ_pp_s', 'DJ_pp_s', 'DDJ_pp_s', 'PJ_pp_s', 'TJ_pp_s']
             jitter  = {'RJ_rms_s': rj, 'TJ_s': tj}
-            jitter.update({k: clamp_jitter(v if v < NO_RESULT else None)
+            jitter.update({k: clamp_jitter(v if v < NO_RESULT else None, max_jitter_s)
                            for k, v in zip(labels, all_vals)})
         except Exception as e:
             print(f"  RJDJ failed: {e}")
@@ -316,7 +358,7 @@ def run_scpi():
             scope.query('*OPC?')
             time.sleep(2)   # give the histogram time to render
 
-            jitter_png = f'data/jitter_{CDR_PRESET}_{ts}.png'
+            jitter_png = os.path.join(cfg['output_dir'], f"jitter_{cfg['cdr_preset']}_{ts}.png")
             _save_screenshot(scope, jitter_png)
 
             # Save jitter data to CSV on the scope's local disk (optional)
@@ -329,77 +371,15 @@ def run_scpi():
             jitter_png = None
 
         # ── Save results ───────────────────────────────────────────────────
-        DSA91204A(VISA_ADDRESS).save_results(
-            f'data/results_{CDR_PRESET}_{ts}', CHANNEL, DATA_RATE, eye, jitter)
+        results_base = os.path.join(cfg['output_dir'], f"results_{cfg['cdr_preset']}_{ts}")
+        DSA91204A(cfg['visa_address']).save_results(
+            results_base, cfg['channel'], cfg['data_rate_bps'], eye, jitter)
 
-        print(f"\nDone. Files saved with tag: {CDR_PRESET}_{ts}")
+        print(f"\nDone. Files saved with tag: {cfg['cdr_preset']}_{ts}")
         return eye, jitter
 
     finally:
         scope.close()
 
-
-# ── RPI path (currently blocked on Win11 — see module docstring) ───────────
-
-def run_rpi():
-    print("\n" + "=" * 50)
-    print("RPI PATH (Windows only)")
-    print("=" * 50)
-    from dsa91204A_rpi import DSA91204A_RPI
-    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-    os.makedirs('data', exist_ok=True)
-
-    preset = CDR_PRESETS[CDR_PRESET]
-    scope  = DSA91204A_RPI(VISA_ADDRESS.replace('5025::SOCKET', 'inst0::INSTR'))
-    scope.connect()
-    try:
-        scope.setup_sda(
-            channel=CHANNEL_INT,
-            data_rate_bps=DATA_RATE,
-            clock_method=preset['method'],
-            jtf_bw_hz=preset['bw_hz'],
-            pll_order=2,
-            ber=BER,
-        )
-        scope.run()
-        print(f"Accumulating for {ACCUM_TIME_S}s...")
-        time.sleep(ACCUM_TIME_S)
-        scope.stop()
-
-        eye    = scope.measure_eye()
-        jitter = scope.measure_rjdj()
-        scope.save_image(f'data/rpi_eye_{ts}.png')
-        return eye, jitter
-    finally:
-        scope.disconnect()
-
-
-def compare(scpi_eye, scpi_jitter, rpi_eye, rpi_jitter):
-    print("\n" + "=" * 50)
-    print("COMPARISON")
-    print("=" * 50)
-    print(f"{'Metric':<22} {'SCPI':>15} {'RPI':>15} {'Delta':>15}")
-    print("-" * 67)
-    for k in scpi_eye:
-        if k in rpi_eye:
-            a, b = scpi_eye[k], rpi_eye[k]
-            if a is None or b is None:
-                print(f"{k:<22} {'NO RESULT':>15} {'NO RESULT':>15} {'N/A':>15}")
-            else:
-                print(f"{k:<22} {a:>15.6g} {b:>15.6g} {abs(a - b):>15.6g}")
-    for k in scpi_jitter:
-        if k in rpi_jitter:
-            a, b = scpi_jitter[k], rpi_jitter[k]
-            if a is None or b is None:
-                print(f"{k:<22} {'NO RESULT':>15} {'NO RESULT':>15} {'N/A':>15}")
-            else:
-                print(f"{k:<22} {a * 1e12:>14.3f}ps {b * 1e12:>14.3f}ps "
-                      f"{abs(a - b) * 1e12:>14.3f}ps")
-
-
 if __name__ == '__main__':
-    scpi_eye, scpi_jitter = run_scpi()
-
-    # if platform.system() == 'Windows':
-    #     rpi_eye, rpi_jitter = run_rpi()
-    #     compare(scpi_eye, scpi_jitter, rpi_eye, rpi_jitter)
+    run_scpi(config_from_args(parse_args()))
