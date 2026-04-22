@@ -26,11 +26,11 @@ DEFAULT_CONFIG = {
     'eye_ui_shown': 2.5,
     'ber': 1e-12,
     'accum_time_s': 5,
-    'cdr_preset': 'very_tight',
+    'cdr_preset': 'second_order_pll',
     'channel_scale_v': 0.5,
     'channel_offset_v': 0.0,
-    'channel_coupling': 'DC',
-    'channel_impedance': 'FIFTY',
+    'channel_coupling': None,
+    'channel_impedance': None,
     'sample_rate_sps': 40e9,
     'enable_eye_fold': False,
     'enable_jitter_histogram': False,
@@ -71,6 +71,11 @@ def build_cdr_presets(data_rate_bps):
             'method': 'CFRequency', 'bw_mode': None,
             'bw_hz': data_rate_bps, 'edge': 'BOTH',
             'note': 'Constant frequency — ideal fixed-rate clock, no jitter tracking',
+        },
+        'second_order_pll': {
+            'method': 'PLL', 'bw_mode': 'JTF',
+            'bw_hz': data_rate_bps / 1667, 'edge': 'BOTH',
+            'note': 'Second-order PLL clock recovery, JTF bandwidth = data_rate/1667',
         },
         'oif_cei': {
             'method': 'PLL', 'bw_mode': 'JTF',
@@ -185,19 +190,24 @@ def _setup_clock_recovery(scope, preset: dict):
     edge    = preset['edge']
 
     print(f"[CDR] {preset['note']}")
-    scope.write(f':MEASure:CLOCk:METHod {method}')
+    write_checked(scope, f':MEASure:CLOCk:METHod {method}', 'CDR')
 
     if method == 'CFRequency':
-        scope.write(f':MEASure:CLOCk:METHod:CFRequency {bw_hz:.6e}')
+        write_checked(scope, f':MEASure:CLOCk:METHod:CFRequency {bw_hz:.6e}', 'CDR')
     elif bw_mode and bw_hz:
-        scope.write(f':MEASure:CLOCk:METHod:{bw_mode} {bw_hz:.6e}')
+        write_checked(scope, f':MEASure:CLOCk:METHod:{bw_mode} {bw_hz:.6e}', 'CDR')
 
     if edge and method != 'NONE':
-        scope.write(f':MEASure:CLOCk:METHod:EDGE {edge}')
+        write_checked(scope, f':MEASure:CLOCk:METHod:EDGE {edge}', 'CDR')
 
     if method not in ('NONE', 'CFRequency'):
-        scope.write(':MEASure:CLOCk:VERTical:RANGe 1.0')
-        scope.write(':MEASure:CLOCk:VERTical:OFFSet 0.0')
+        write_checked(scope, ':MEASure:CLOCk:VERTical:RANGe 1.0', 'CDR')
+        write_checked(scope, ':MEASure:CLOCk:VERTical:OFFSet 0.0', 'CDR')
+
+    try:
+        print(f"[CDR] method readback: {scope.query(':MEASure:CLOCk:METHod?').strip()}")
+    except Exception as e:
+        print(f"[CDR] method readback failed: {e}")
 
 
 
@@ -248,7 +258,9 @@ def run_scpi(cfg):
         write_checked(scope, f":{cfg['channel']}:DISPlay ON", 'Channel setup')
         write_checked(scope, f":{cfg['channel']}:SCALe {cfg['channel_scale_v']}", 'Channel setup')
         write_checked(scope, f":{cfg['channel']}:OFFSet {cfg['channel_offset_v']}", 'Channel setup')
-        write_checked(scope, f":{cfg['channel']}:COUPling {cfg['channel_coupling']}", 'Channel setup')
+        if cfg.get('channel_coupling'):
+            write_checked(scope, f":{cfg['channel']}:COUPling {cfg['channel_coupling']}",
+                          'Channel setup')
         if cfg.get('channel_impedance'):
             write_checked(scope, f":{cfg['channel']}:IMPedance {cfg['channel_impedance']}",
                           'Channel setup')
@@ -310,12 +322,13 @@ def run_scpi(cfg):
                   f"(configured: {cfg['data_rate_bps']/1e9:.6f} Gbps)")
 
         # ── RJ/DJ — enable last, wait for SDA engine ───────────────────────
-        scope.write(f":MEASure:RJDJ:SOURce {cfg['channel']}")
-        scope.write(f":MEASure:RJDJ:BER {cfg['ber']}")
-        scope.write(':MEASure:RJDJ:METHod BOTH')
-        scope.write(':MEASure:RJDJ:INTerpolate ON')
-        scope.write(':MEASure:RJDJ:STATe ON')
+        write_checked(scope, f":MEASure:RJDJ:SOURce {cfg['channel']}", 'RJDJ setup')
+        write_checked(scope, f":MEASure:RJDJ:BER {cfg['ber']}", 'RJDJ setup')
+        write_checked(scope, ':MEASure:RJDJ:METHod BOTH', 'RJDJ setup')
+        write_checked(scope, ':MEASure:RJDJ:INTerpolate ON', 'RJDJ setup')
+        write_checked(scope, ':MEASure:RJDJ:STATe ON', 'RJDJ setup')
         scope.query('*OPC?')
+        dump_errors(scope, 'RJDJ setup')
         time.sleep(3)
 
         # ── Run and accumulate ─────────────────────────────────────────────
